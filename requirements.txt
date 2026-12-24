@@ -1,0 +1,11 @@
+numpy==2.4.6
+pandas==2.2.3
+scipy==1.18.1
+scikit-learn==1.6.1
+tensorflow==2.22.0
+keras==3.15.1
+matminer==0.10.0
+pymatgen==2025.10.7
+joblib==1.6.0
+openpyxl==3.1.5
+matplotlib==3.10.0
