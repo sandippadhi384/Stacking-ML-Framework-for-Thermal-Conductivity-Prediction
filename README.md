@@ -65,12 +65,6 @@ Install SHAP compatible with the recorded TensorFlow and scikit-learn versions, 
 
 The released models are newly regenerated models, not the lost original trained weights. The original notebook workflow was retained, with seed control for reproducibility; hardware and library differences can change training results. The 10% subset is **not an independent test set for the stacking model** because it is used to fit the SVR, and it is also used for ANN early stopping. Splitting is row-level, not composition-disjoint. These outputs should not be presented as independent generalization estimates or assumed identical to the paper.
 
-| Model | Historical subset R² | MAE (W/mK) | RMSE (W/mK) |
-| --- | ---: | ---: | ---: |
-| ANN | 0.939084 | 0.280714 | 0.509166 |
-| GB | 0.917283 | 0.346843 | 0.593322 |
-| Stacking | 0.935639 | 0.263985 | 0.523364 |
-
 See results/model_performance.csv for full precision and training metrics. The uploaded run records a successful reload check. The package audit separately checked hashes, feature order, cached inputs against saved preprocessing statistics, GB and SVR predictions, and metrics; the ANN archive was structurally checked, but TensorFlow was unavailable for independent ANN execution.
 
 ## Reference
