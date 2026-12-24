@@ -1,0 +1,29 @@
+{
+    "protocol": "historical workflow, 10% subset reused by ANN early stopping and SVR fitting",
+    "feature_count": 331,
+    "training_samples": 2129,
+    "test_samples": 239,
+    "random_state": 42,
+    "meta_feature_order": [
+        "GB",
+        "ANN"
+    ],
+    "original_workbook_sha256": "90b24a4f0597f4307ffdb771d9686171ce3ace5cc43f4ef8597f2820f5c74bbf",
+    "cleaned_csv_sha256": "84c500b25749dec994ec66a607ddb2c871b5b2d6b971aaa68f3c6f9d75e5257a",
+    "software_versions": {
+        "numpy": "2.4.6",
+        "pandas": "2.2.3",
+        "scipy": "1.18.1",
+        "scikit-learn": "1.6.1",
+        "tensorflow": "2.22.0",
+        "keras": "3.15.1",
+        "matminer": "0.10.0",
+        "pymatgen": "2025.10.7",
+        "joblib": "1.6.0",
+        "openpyxl": "3.1.5",
+        "matplotlib": "3.10.0"
+    },
+    "python": "3.13.18",
+    "reload_check": "passed",
+    "note": "Newly regenerated weights; not the original saved models. Model fitting uses row-level splits."
+}
