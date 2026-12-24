@@ -1,305 +1,254 @@
-
-"""
-Data curation and feature generation for oxide thermal-conductivity ML.
-
-Workflow
---------
-1. Load the oxide dataset
-2. Convert chemical formulas to pymatgen Composition type formula for further processing
-3. Generate composition-based features using matminer
-4. change the categorical features to numerical using one-hot-encoder 
-5. Remove missing, zero deviation, and duplicate features 
-
-This code follows the feature extraction workflow used in this research work.
-"""
-
-from pathlib import Path
-from typing import Iterable
-
 import numpy as np
 import pandas as pd
+import json
+import joblib
+import shutil
+import hashlib
+import sys
+import subprocess
+import argparse
+from pathlib import Path
+from datetime import datetime
+from importlib.metadata import version
 
-from matminer.featurizers.composition import (
-    ElementProperty,
-    ElementFraction,
-    Stoichiometry,
-    AtomicOrbitals,
-    YangSolidSolution,
-    Meredig,
-)
+SEED = 42
+EXPECTED_FEATURES = 331
+ROOT = Path(__file__).resolve().parents[1]
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--data", type=Path, default=ROOT / "Dataset" / "Final ML Datasets - Copy.xlsx")
+parser.add_argument("--output", type=Path, default=ROOT / "regenerated_features")
+args = parser.parse_args()
+DATA_FILE = args.data.resolve()
+out = args.output.resolve()
+if out.exists():
+    raise FileExistsError("Choose a new --output folder so existing files are not overwritten.")
+data_dir = out / "Dataset"
+model_dir = out / "trained_models"
+for folder in [data_dir, model_dir]:
+    folder.mkdir(parents=True)
+
+dataset = pd.read_excel(DATA_FILE)
+dataset2 = dataset.copy()
+
+required_columns = ["Chemical Formula", "Temperature(K)", "Thermal Conductivity(W/mK)"]
+if dataset.columns.tolist() != required_columns:
+    raise ValueError("The Excel columns do not match the original notebook.")
+
+if dataset.shape != (2386, 3):
+    raise ValueError(f"Expected original dataset shape (2386, 3), obtained {dataset.shape}.")
+
+if dataset[required_columns].isna().any().any():
+    raise ValueError("Unexpected missing values in the original workbook.")
+
+if (dataset["Chemical Formula"] == "SrSnO3").any():
+    raise ValueError("The original workbook should not include the appended SrSnO3 rows.")
+
+shutil.copy2(DATA_FILE, data_dir / DATA_FILE.name)
+print("Original dataset shape:", dataset.shape)
+print("Output folder:", out)
+
+srca=pd.DataFrame({"temperature1(K)":[80,90,100,120,140,160,180,200,220,240,260,280,300,303,323,373,423,473,523,573,623,673,723,773,823,873]})
+srca["Chemical Formula"]="SrSnO3"
+srca["Temperature(K)"]=[80,90,100,120,140,160,180,200,220,240,260,280,300,303,323,373,423,473,523,573,623,673,723,773,823,873]
+srca["Thermal Conductivity(W/mK)"]=0
+srca.drop(columns=["temperature1(K)"],axis=1,inplace=True)
+
+dataset2=pd.concat([dataset2,srca])
+dataset2.reset_index(drop=True,inplace=True)
+print("Dataset with prediction rows:", dataset2.shape)
+
 from matminer.featurizers.conversions import StrToComposition
 
-RANDOM_STATE = 42
+converter = StrToComposition()
+dataset2 = converter.featurize_dataframe(dataset2, "Chemical Formula")
 
-# Maximum allowed fraction of missing values in a feature column.
-# Keep this consistent with the original notebook.
-MISSING_THRESHOLD = 0.50
+from matminer.featurizers.composition import ElementProperty
+ep_feat = ElementProperty.from_preset(preset_name="deml")
+dataset3 = ep_feat.featurize_dataframe(dataset2, col_id="composition",ignore_errors=True)
 
-# Columns that should not be used as ML features.
-TARGET_COLUMN = "thermal_conductivity"
+from matminer.featurizers.composition import ElementProperty
+ep_feat = ElementProperty.from_preset(preset_name="magpie")
+dataset3 = ep_feat.featurize_dataframe(dataset3, col_id="composition")
+print("After DEML and Magpie:", dataset3.shape)
 
-FORMULA_COLUMN = "composition"
+# 1. Element fractions (composition one-hot encoding)
+from matminer.featurizers.composition import ElementFraction
+ef_feat = ElementFraction()
+dataset3 = ef_feat.featurize_dataframe(dataset3, "composition", ignore_errors=True)
 
+#2. stoichiometry
+from matminer.featurizers.composition import Stoichiometry
+ef_feat = Stoichiometry()
+dataset3 = ef_feat.featurize_dataframe(dataset3, "composition", ignore_errors=True)
 
-#load the data
+# 3. Atomic orbitals (HOMO/LUMO levels)
+from matminer.featurizers.composition import AtomicOrbitals
+ao_feat = AtomicOrbitals()
+dataset3 = ao_feat.featurize_dataframe(dataset3, "composition", ignore_errors=True)
 
-def load_dataset(file_path: str | Path) -> pd.DataFrame:
-    file_path = Path(file_path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"Dataset not found: {file_path}")
-    if file_path.suffix.lower() in {".xlsx", ".xls"}:
-        df = pd.read_excel(file_path)
-    elif file_path.suffix.lower() == ".csv":
-        df = pd.read_csv(file_path)
-    else:
-        raise ValueError("Unsupported file format. Use .xlsx, .xls, or .csv.")
-    print(f"Loaded dataset: {df.shape[0]} rows × {df.shape[1]} columns")
-    return df
+# 4. Yang solid solution descriptors (mixing entropy, etc.)
+from matminer.featurizers.composition import YangSolidSolution
+yang_feat = YangSolidSolution()
+dataset3 = yang_feat.featurize_dataframe(dataset3, "composition", ignore_errors=True)
+#dataset3["Yang delta"]=dataset3["Yang delta"].fillna(dataset3["Yang delta"].mean())
 
-# Data curation
-#remove space if there and add "_"
-def standardize_column_names(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df.columns = (df.columns.astype(str).str.strip().str.replace(" ", "_", regex=False))
-    return df
+# 5. Meredig features (classic hand-crafted descriptors)
+from matminer.featurizers.composition import Meredig
+meredig_feat = Meredig()
+dataset3 = meredig_feat.featurize_dataframe(dataset3, "composition", ignore_errors=True)
+print("After all feature generation:", dataset3.shape)
 
-#handle any missing values
-def remove_high_missing_columns(df: pd.DataFrame,threshold: float = MISSING_THRESHOLD,) -> pd.DataFrame:
-    df = df.copy()
-    missing_fraction = df.isna().mean()
+nan_list=[]
+for i in range(5,len(dataset3.columns)):
+  if dataset3[dataset3.columns[i]].isnull().sum()>250:
+    nan_list.append(i)
+missing_columns = dataset3.columns[nan_list].tolist()
+print("Features with more than 250 missing values:", len(missing_columns))
+dataset3.drop(dataset3.columns[nan_list], axis=1, inplace=True)
 
-    columns_to_remove = missing_fraction[missing_fraction > threshold].index.tolist()
+from sklearn.preprocessing import OneHotEncoder
 
-    if columns_to_remove:
-        print(f"Removing {len(columns_to_remove)} columns "
-            f"with > {threshold:.0%} missing values.")
-        df = df.drop(columns=columns_to_remove)
-    return df
+encoders = {}
+categorical_columns = [
+    "LUMO_element", "LUMO_character",
+    "HOMO_element", "HOMO_character"
+]
 
-# remove if any constant coloumns
-def remove_constant_columns(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    constant_columns = [column for column in df.columns if df[column].nunique(dropna=False) <= 1]
-    if constant_columns:
-        print(f"Removing {len(constant_columns)} constant columns.")
-        df = df.drop(columns=constant_columns)
-    return df
+# Same encoding order as the original notebook.
+for col in categorical_columns:
+    enc = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
+    encoded = enc.fit_transform(dataset3[[col]])
+    encoded_df = pd.DataFrame(
+        encoded,
+        columns=enc.get_feature_names_out([col]),
+        index=dataset3.index
+    )
+    dataset3 = pd.concat([dataset3.drop(columns=[col]), encoded_df], axis=1)
+    encoders[col] = enc
 
-#remove duplicate columns
-def remove_duplicate_columns(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    duplicated_columns = df.T.duplicated()
-    columns_to_remove = df.columns[duplicated_columns].tolist()
-    if columns_to_remove:
-        print(f"Removing {len(columns_to_remove)} duplicate columns.")
-        df = df.loc[:, ~duplicated_columns]
-    return df
+joblib.dump(encoders, model_dir / "encoders.joblib")
+print("After one-hot encoding:", dataset3.shape)
 
-# data curation
-def curate_dataset(
-    df: pd.DataFrame,
-    missing_threshold: float = MISSING_THRESHOLD) -> pd.DataFrame:
-    print("\nStarting data curation...")
-    df = standardize_column_names(df)
-    print(f"Initial shape: {df.shape}")
-    df = remove_high_missing_columns(df,threshold=missing_threshold)
-    df = remove_constant_columns(df)
-    df = remove_duplicate_columns(df)
-    print(f"Final curated shape: {df.shape}")
-    return df
+std_zero_columns=[]
+for i in range(8,len(dataset3.columns)):
+  if dataset3.iloc[:,i].std()==0:
+    std_zero_columns.append(dataset3.columns[i])
+print("Zero standard deviation features:", len(std_zero_columns))
+for i in std_zero_columns:
+  dataset3.drop(i,axis=1,inplace=True)
+print("After zero standard deviation removal:", dataset3.shape)
 
-# converting formulas into composition
-def convert_formulas_to_compositions(
-    df: pd.DataFrame,formula_column: str = FORMULA_COLUMN,) -> pd.DataFrame:
-    df = df.copy()
+dataset4 = dataset3.copy()
 
-    if formula_column not in df.columns:
-        raise KeyError(
-            f"'{formula_column}' column was not found in the dataset.")
-    print("\nConverting chemical formulas to Composition objects...")
-    converter = StrToComposition(target_col_id="composition_obj")
-    df = converter.featurize_dataframe(df,formula_column,ignore_errors=True)
-    return df
+# Identify duplicate columns by content as in the original notebook.
+dup_cols = []
+for i in range(len(dataset3.columns)):
+    for j in range(i + 1, len(dataset3.columns)):
+        if dataset3.iloc[:, i].equals(dataset3.iloc[:, j]):
+            dup_cols.append(dataset3.columns[j])
 
+print("Duplicate columns by content:", len(dup_cols))
 
-#features extraction using compositions
-def generate_element_property_features(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    print("\nadding DEML elemental-property features...")
-    deml = ElementProperty.from_preset("deml")
-    df = deml.featurize_dataframe(df,col_id="composition_obj",ignore_errors=True)
-    print("Generating Magpie elemental-property features...")
-    magpie = ElementProperty.from_preset("magpie")
-    df = magpie.featurize_dataframe(df,col_id="composition_obj",ignore_errors=True)
-    return df
-# elemental fraction features
-def generate_element_fraction_features(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    print("\nGenerating elemental fraction features...")
-    featurizer = ElementFraction()
-    df = featurizer.featurize_dataframe(df,col_id="composition_obj",ignore_errors=True)
-    return df
-# stociometric features
-def generate_stoichiometry_features(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    print("\nGenerating stoichiometry features...")
-    featurizer = Stoichiometry()
-    df = featurizer.featurize_dataframe(df,col_id="composition_obj",ignore_errors=True)
-    return df
-# atomic oorbital features
-def generate_atomic_orbital_features(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    print("\nGenerating atomic orbital features...")
-    featurizer = AtomicOrbitals()
-    df = featurizer.featurize_dataframe(df,col_id="composition_obj",ignore_errors=True)
-    return df
-# yang features
-def generate_yang_features(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    print("\nGenerating Yang solid-solution features...")
-    featurizer = YangSolidSolution()
-    df = featurizer.featurize_dataframe(df,col_id="composition_obj",ignore_errors=True)
-    return df
-#meredig features
-def generate_meredig_features(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    print("\nGenerating Meredig features...")
-    featurizer = Meredig()
-    df = featurizer.featurize_dataframe(df,col_id="composition_obj",ignore_errors=True)
-    return df
+duplicate_columns = [
+    'MagpieData mean Number', 'mean Number', 'MagpieData minimum AtomicWeight',
+    'MagpieData maximum AtomicWeight', 'MagpieData range AtomicWeight', 'MagpieData mean AtomicWeight',
+    'mean AtomicWeight', 'MagpieData mean Row', 'mean Row',
+    'MagpieData minimum MeltingT', 'MagpieData maximum Electronegativity', 'range Number',
+    'mean Number', 'mean AtomicWeight', 'mean Column',
+    'mean Row', 'range Electronegativity', 'mean Electronegativity',
+    'MagpieData maximum NsUnfilled', 'MagpieData range NsUnfilled', 'avg s valence electrons',
+    'avg p valence electrons', 'avg d valence electrons', 'MagpieData range NfValence',
+    'avg f valence electrons', 'MagpieData range NsUnfilled', 'MagpieData range NdUnfilled',
+    'MagpieData range NfUnfilled', 'MagpieData range GSbandgap', 'MagpieData range GSmagmom',
+    'Li fraction', 'C fraction', 'N fraction',
+    'O fraction', 'Na fraction', 'Mg fraction',
+    'Al fraction', 'Si fraction', 'P fraction',
+    'S fraction', 'Cl fraction', 'Ca fraction',
+    'Sc fraction', 'Ti fraction', 'Cr fraction',
+    'Mn fraction', 'Fe fraction', 'Co fraction',
+    'Ni fraction', 'Cu fraction', 'Zn fraction',
+    'Ga fraction', 'Ge fraction', 'As fraction',
+    'Se fraction', 'Br fraction', 'Sr fraction',
+    'Y fraction', 'Zr fraction', 'Nb fraction',
+    'Mo fraction', 'Ru fraction', 'Ag fraction',
+    'Cd fraction', 'In fraction', 'Sn fraction',
+    'Sb fraction', 'Te fraction', 'I fraction',
+    'Cs fraction', 'Ba fraction', 'La fraction',
+    'Ce fraction', 'Pr fraction', 'Nd fraction',
+    'Sm fraction', 'Eu fraction', 'Gd fraction',
+    'Dy fraction', 'Ho fraction', 'Er fraction',
+    'Tm fraction', 'Yb fraction', 'Lu fraction',
+    'Hf fraction', 'Ta fraction', 'W fraction',
+    'Tl fraction', 'Pb fraction', 'Bi fraction',
+    'U fraction', 'Pu fraction', 'HOMO_element_As',
+    'HOMO_element_Co', 'HOMO_element_Cr', 'HOMO_element_Dy',
+    'HOMO_element_Er', 'HOMO_element_Eu', 'HOMO_element_La',
+    'HOMO_element_Mn', 'HOMO_element_Nd', 'HOMO_element_Ru',
+    'HOMO_element_Sm', 'HOMO_element_Ta', 'HOMO_element_Yb',
+    'LUMO_character_nan', 'HOMO_element_nan', 'HOMO_character_nan',
+    'HOMO_element_nan', 'HOMO_character_nan', 'HOMO_character_nan',
+]
 
-#generate all features
-def generate_composition_features(df: pd.DataFrame,) -> pd.DataFrame:
-    print("COMPOSITION FEATURE GENERATION")
-    df = generate_element_property_features(df)
-    df = generate_element_fraction_features(df)
-    df = generate_stoichiometry_features(df)
-    df = generate_atomic_orbital_features(df)
-    df = generate_yang_features(df)
-    df = generate_meredig_features(df)
-    print(f"\nFeature generation completed: "f"{df.shape[0]} rows × {df.shape[1]} columns")
-    return df
+# Use the original manually specified list, not a new dynamic selection.
+missing = [col for col in duplicate_columns if col not in dataset4.columns]
 
-# convert categorical features into numerial columns using one hot encoder (HOMO/LUMO features)
-def encode_categorical_features(df: pd.DataFrame,categorical_columns: Iterable[str] | None = None) -> pd.DataFrame:
-    df = df.copy()
-    if categorical_columns is None:
-        categorical_columns = [column for column in ["HOMO", "LUMO"] if column in df.columns]
-    categorical_columns = list(categorical_columns)
-    if not categorical_columns:
-        print("\nNo categorical HOMO/LUMO columns found.")
-        return df
-    print(f"\nEncoding categorical columns:{categorical_columns}")
-    df = pd.get_dummies(df,columns=categorical_columns,dtype=int,)
-    return df
+cleaning_info = {
+    "missing_value_columns": missing_columns,
+    "zero_std_columns": std_zero_columns,
+    "detected_duplicate_columns": dup_cols,
+    "original_duplicate_list": duplicate_columns,
+    "missing_from_original_duplicate_list": missing,
+    "columns_before_manual_drop": dataset4.columns.tolist()
+}
+with open(model_dir / "feature_cleaning.json", "w") as f:
+    json.dump(cleaning_info, f, indent=4)
 
+if missing:
+    print("Missing original columns:", missing)
+    print("Cleaning diagnostics saved:", model_dir / "feature_cleaning.json")
+    raise ValueError("Feature names differ from the original notebook. Check before training.")
 
-#feature clening
-def remove_non_feature_columns(df: pd.DataFrame,
-    target_column: str = TARGET_COLUMN,
-    formula_column: str = FORMULA_COLUMN) -> pd.DataFrame:
-    df = df.copy()
-    columns_to_drop = []
-    # chemical formula is not an ML feature.
-    if formula_column in df.columns:
-        columns_to_drop.append(formula_column)
-    # The pymatgen Composition object cannot be used for ML models.
-    if "composition_obj" in df.columns:
-        columns_to_drop.append("composition_obj")
-    columns_to_drop = list(set(columns_to_drop))
-    if columns_to_drop:
-        df = df.drop(columns=columns_to_drop, errors="ignore")
-    return df
+dataset4.drop(duplicate_columns, axis=1, inplace=True)
+print("Cleaned dataset shape:", dataset4.shape)
 
-# remove columns with missing values
-def remove_feature_columns_with_missing_values(df: pd.DataFrame,
-    target_column: str = TARGET_COLUMN,
-    threshold: float = MISSING_THRESHOLD) -> pd.DataFrame:
-    df = df.copy()
-    feature_columns = [column for column in df.columns if column != target_column]
-    missing_fraction = df[feature_columns].isna().mean()
-    columns_to_remove = missing_fraction[missing_fraction > threshold].index.tolist()
-    if columns_to_remove:
-        print(f"Removing {len(columns_to_remove)} feature columns "
-            f"with excessive missing values.")
-        df = df.drop(columns=columns_to_remove)
-    return df
+# Keep dataset4 unchanged in memory; remove the Composition object only for CSV.
+dataset4.drop(columns=["composition"]).to_csv(
+    data_dir / "cleaned_features.csv", index=False
+)
 
-#remove contant features having zero deviation
-def remove_constant_features(df: pd.DataFrame,target_column: str = TARGET_COLUMN) -> pd.DataFrame:
-    df = df.copy()
-    feature_columns = [column for column in df.columns if column != target_column]
-    constant_columns = [column for column in feature_columns if df[column].nunique(dropna=False) <= 1]
-    if constant_columns:
-        print(f"Removing {len(constant_columns)} constant features.")
-        df = df.drop(columns=constant_columns)
-    return df
+x1 = dataset4.drop(
+    ["Chemical Formula", "composition", "Thermal Conductivity(W/mK)"],
+    axis=1
+)
+x = x1.iloc[:2386, :]
+z = x1.iloc[2386:, :]
+y = dataset4.loc[:2385, "Thermal Conductivity(W/mK)"]
 
-# remove duplicate features
-def remove_duplicate_features(df: pd.DataFrame,target_column: str = TARGET_COLUMN) -> pd.DataFrame:
-    df = df.copy()
-    target = None
-    if target_column in df.columns:
-        target = df[target_column].copy()
-        feature_df = df.drop(columns=[target_column])
-    else:
-        feature_df = df
-    duplicated = feature_df.T.duplicated()
-    duplicate_columns = feature_df.columns[duplicated].tolist()
-    if duplicate_columns:
-        print(f"Removing {len(duplicate_columns)} duplicate features.")
-        feature_df = feature_df.loc[:,~duplicated]
-    if target is not None:
-        feature_df[target_column] = target
-    return feature_df
-#clean features
-def clean_features(df: pd.DataFrame,target_column: str = TARGET_COLUMN,
-    missing_threshold: float = MISSING_THRESHOLD) -> pd.DataFrame:
-    print("FEATURE CLEANING")
-    df = remove_non_feature_columns(df,target_column=target_column)
-    df = remove_feature_columns_with_missing_values(df,target_column=target_column,
-        threshold=missing_threshold)
-    df = remove_constant_features(df,target_column=target_column)
-    df = remove_duplicate_features(df,target_column=target_column)
-    print(f"\nFinal feature dataset: "
-        f"{df.shape[0]} rows × {df.shape[1]} columns")
-    return df
+feature_names = x1.columns.tolist()
 
-#build the features and all
-def build_feature_dataset(
-    input_file: str | Path,
-    output_file: str | Path,
-    target_column: str = TARGET_COLUMN,
-    formula_column: str = FORMULA_COLUMN,
-    missing_threshold: float = MISSING_THRESHOLD) -> pd.DataFrame:
-    #load data
-    df = load_dataset(input_file)
-    # Data curation
-    df = curate_dataset(df,missing_threshold=missing_threshold)
-    #Convert formulas to compositions
-    df = convert_formulas_to_compositions(df,formula_column=formula_column)
-    #generate composition-based features
-    df = generate_composition_features(df)
-    #use one hot encoder
-    df = encode_categorical_features(df)
-    #feature clening
-    df = clean_features(df,target_column=target_column,
-        missing_threshold=missing_threshold)
-    #save the final output
-    output_file = Path(output_file)
-    output_file.parent.mkdir(parents=True,exist_ok=True)
-    df.to_csv(output_file,index=False)
-    if target_column in df.columns:
-        print(f"Target      : {target_column}")
+with open(model_dir / "feature_names.json", "w") as f:
+    json.dump(feature_names, f, indent=4)
 
-    return df
+print("Cleaned CSV:", data_dir / "cleaned_features.csv")
+print("x shape:", x.shape)
+print("z shape:", z.shape)
+print("y shape:", y.shape)
 
-#grt the output after all operations
-INPUT_FILE = "data/raw/Final ML Datasets - Copy.xlsx" #my file name
-OUTPUT_FILE = "data/processed/oxide_features.csv"
-build_feature_dataset(
-        input_file=INPUT_FILE,
-        output_file=OUTPUT_FILE,
-        target_column="thermal_conductivity",
-        formula_column="composition",
-        missing_threshold=0.50)
+if x.shape != (2386, EXPECTED_FEATURES) or z.shape != (26, EXPECTED_FEATURES):
+    raise ValueError(
+        f"Expected {EXPECTED_FEATURES} features; got {x.shape[1]}. "
+        "The cleaned CSV and feature names have been saved. "
+        "Review before training."
+    )
+
+if not x1.columns.is_unique:
+    raise ValueError("Duplicate feature names found.")
+
+if not all(pd.api.types.is_numeric_dtype(x1[col]) for col in x1.columns):
+    raise ValueError("Some model input columns are not numeric.")
+
+if np.isinf(x1.to_numpy(dtype=float)).any():
+    raise ValueError("Infinite feature values found. Check the feature generation output.")
+
+print("Feature-count check passed.")
